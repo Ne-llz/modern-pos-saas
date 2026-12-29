@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Camera, LogOut, Minus, Plus, Printer, MessageCircle, ShoppingCart, BarChart3,
   Package, AlertTriangle, Sun, Moon, RefreshCw, Trash2, Boxes, Clock, PauseCircle,
@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { Html5QrcodeScanner } from 'html5-qrcode'
 import InventoryView from './InventoryView'
+import ProfitView from './ProfitView';
 import ShiftsView from './ShiftsView'
 import SettingsView from './SettingsView'
 import AdminView from './AdminView'
@@ -327,7 +328,8 @@ export default function App() {
     ] : []),
     ...(perms.pos ? [{ id: 'shifts', label: 'Shifts', icon: Clock }] : []),
     ...((perms.pos || perms.inventory || perms.reports) ? [{ id: 'alerts', label: 'Low Stock', icon: AlertTriangle, badge: lowItems.length }] : []),
-    ...(perms.inventory ? [{ id: 'inventory', label: 'Inventory', icon: Boxes }] : []),
+    ...(perms.inventory ? [{ id: 'inventory', label: 'Inventory', icon: Boxes }
+    ...(perms?.costs || permissions?.costs ? [{ id: 'profit', label: 'Profit Forecast', icon: 'TrendingUp' }] : []),] : []),
     ...(perms.settings ? [{ id: 'settings', label: 'Settings', icon: Settings }] : []),
     ...(data.is_superuser ? [{ id: 'admin', label: 'SaaS Admin', icon: ShieldCheck }] : []),
   ]
