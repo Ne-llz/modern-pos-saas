@@ -328,8 +328,8 @@ export default function App() {
     ] : []),
     ...(perms.pos ? [{ id: 'shifts', label: 'Shifts', icon: Clock }] : []),
     ...((perms.pos || perms.inventory || perms.reports) ? [{ id: 'alerts', label: 'Low Stock', icon: AlertTriangle, badge: lowItems.length }] : []),
-    ...(perms.inventory ? [{ id: 'inventory', label: 'Inventory', icon: Boxes }
-    ...(perms?.costs || permissions?.costs ? [{ id: 'profit', label: 'Profit Forecast', icon: 'TrendingUp' }] : []),] : []),
+    ...(perms.inventory ? [{ id: 'inventory', label: 'Inventory', icon: Boxes }] : []),
+    ...(perms.costs ? [{ id: 'profit', label: 'Profit Forecast', icon: TrendingUp }] : []),
     ...(perms.settings ? [{ id: 'settings', label: 'Settings', icon: Settings }] : []),
     ...(data.is_superuser ? [{ id: 'admin', label: 'SaaS Admin', icon: ShieldCheck }] : []),
   ]
