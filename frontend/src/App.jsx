@@ -618,6 +618,7 @@ export default function App() {
 
         {/* TAB 5: INVENTORY */}
         {tab === 'inventory' && perms.inventory && <InventoryView products={data.products} currency={shop.currency} onRefresh={refresh} />}
+        {tab === 'profit' && perms.costs && <ProfitView products={data.products} business={shop} />}
 
         {/* TAB 8: SAAS ADMIN */}
         {tab === 'admin' && data.is_superuser && <AdminView />}
