@@ -210,6 +210,31 @@ export async function onRequest(context) {
       });
     }
 
+    if (path === '/account/credentials' && method === 'POST') {
+      const currentPw = String(body.current_password || '');
+      const newUsername = String(body.new_username || '').trim();
+      const newPassword = String(body.new_password || '');
+      if (!(await verifyPassword(currentPw, me.password_hash))) {
+        return err('Current password is incorrect.', 401);
+      }
+      if (!newUsername && !newPassword) {
+        return err('Enter a new username or a new password.');
+      }
+      let finalUsername = me.username;
+      if (newUsername && newUsername !== me.username) {
+        if (newUsername.length < 3) return err('Username must be at least 3 characters.');
+        const taken = await db.prepare('SELECT id FROM users WHERE LOWER(username)=LOWER(?) AND id != ?').bind(newUsername, me.id).first();
+        if (taken) return err('That username is already taken.');
+        finalUsername = newUsername;
+      }
+      let finalHash = me.password_hash;
+      if (newPassword) {
+        if (newPassword.length < 6) return err('New password must be at least 6 characters.');
+        finalHash = await hashPassword(newPassword);
+      }
+      await db.prepare('UPDATE users SET username=?, password_hash=? WHERE id=?').bind(finalUsername, finalHash, me.id).run();
+      return json({ ok: true, username: finalUsername });
+    }
     if (path === '/settings' && method === 'PUT') {
       checkPerm('settings');
       await db.prepare(

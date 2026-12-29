@@ -1,4 +1,5 @@
-﻿import { useEffect, useState } from 'react'
+import AccountSecurityCard from './AccountSecurityCard';
+import { useEffect, useState } from 'react'
 import { Save, UserPlus, Trash2 } from 'lucide-react'
 import { updateSettings, fetchStaff, createStaff, deleteStaff } from './db'
 
@@ -141,6 +142,8 @@ export default function SettingsView({ business, currentUser, onRefresh }) {
           </div>
         </div>
       </div>
+    
+      <AccountSecurityCard />
     </div>
   )
 }
