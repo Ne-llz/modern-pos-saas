@@ -1,0 +1,542 @@
+const ALL_PERMS = ['pos', 'reports', 'costs', 'inventory', 'refunds', 'settings'];
+
+const json = (data, status = 200) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+
+const err = (detail, status = 400) => json({ detail }, status);
+
+const toB64Url = (buf) =>
+  btoa(String.fromCharCode(...new Uint8Array(buf)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+const fromB64Url = (str) => {
+  const pad = '='.repeat((4 - (str.length % 4)) % 4);
+  const bin = atob(str.replace(/-/g, '+').replace(/_/g, '/') + pad);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+};
+
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, key, 256);
+  return `${toB64Url(salt)}.${toB64Url(bits)}`;
+}
+
+async function verifyPassword(password, stored) {
+  const [saltStr, hashStr] = (stored || '').split('.');
+  if (!saltStr || !hashStr) return false;
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: fromB64Url(saltStr), iterations: 100000, hash: 'SHA-256' }, key, 256);
+  return toB64Url(bits) === hashStr;
+}
+
+async function signJwt(payload, secret, ttlSeconds) {
+  const header = toB64Url(new TextEncoder().encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
+  const body = toB64Url(new TextEncoder().encode(JSON.stringify({ ...payload, exp: Math.floor(Date.now() / 1000) + ttlSeconds })));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${header}.${body}`));
+  return `${header}.${body}.${toB64Url(sig)}`;
+}
+
+async function verifyJwt(token, secret) {
+  try {
+    const [h, b, s] = token.split('.');
+    if (!h || !b || !s) return null;
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    const ok = await crypto.subtle.verify('HMAC', key, fromB64Url(s), new TextEncoder().encode(`${h}.${b}`));
+    if (!ok) return null;
+    const payload = JSON.parse(new TextDecoder().decode(fromB64Url(b)));
+    if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+const todayStr = () => new Date().toISOString().slice(0, 10);
+const addDays = (dateStr, days) => {
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+};
+
+function subStatus(b) {
+  if (!b.is_active) {
+    return { plan: b.plan, is_active: false, paid_until: b.paid_until || null, grace_days: b.grace_days, status: 'suspended', locked: true, days_left: 0 };
+  }
+  if (b.plan === 'lifetime') {
+    return { plan: 'lifetime', is_active: true, paid_until: null, grace_days: b.grace_days, status: 'lifetime', locked: false, days_left: null };
+  }
+  if (!b.paid_until) {
+    return { plan: 'monthly', is_active: true, paid_until: null, grace_days: b.grace_days, status: 'active', locked: false, days_left: null };
+  }
+  const diff = Math.floor((new Date(`${b.paid_until}T00:00:00Z`) - new Date(`${todayStr()}T00:00:00Z`)) / 86400000);
+  if (diff >= 0) return { plan: 'monthly', is_active: true, paid_until: b.paid_until, grace_days: b.grace_days, status: 'active', locked: false, days_left: diff };
+  if (diff >= -b.grace_days) return { plan: 'monthly', is_active: true, paid_until: b.paid_until, grace_days: b.grace_days, status: 'grace', locked: false, days_left: diff };
+  return { plan: 'monthly', is_active: true, paid_until: b.paid_until, grace_days: b.grace_days, status: 'expired', locked: true, days_left: diff };
+}
+
+function resolvePerms(u) {
+  if (u.role === 'owner') return Object.fromEntries(ALL_PERMS.map((k) => [k, true]));
+  let parsed = {};
+  try { parsed = JSON.parse(u.permissions || '{}'); } catch {}
+  if (Object.keys(parsed).length > 0) return Object.fromEntries(ALL_PERMS.map((k) => [k, Boolean(parsed[k])]));
+  if (u.role === 'manager') return { pos: true, reports: true, costs: true, inventory: true, refunds: true, settings: false };
+  return { pos: true, reports: false, costs: false, inventory: false, refunds: false, settings: false };
+}
+
+async function ensureSeeded(db) {
+  const count = await db.prepare('SELECT COUNT(*) as c FROM users').first('c');
+  if (count > 0) return;
+  const biz = await db.prepare(
+    `INSERT INTO businesses (name, address, phone, currency, secondary_currency, exchange_rate, plan, is_active)
+     VALUES ('Demo Shop', 'Kwekwe, Zimbabwe', '+263770000000', 'USD', 'ZiG', 28.0, 'lifetime', 1)`
+  ).run();
+  const bizId = biz.meta.last_row_id;
+  const pw = await hashPassword('owner123');
+  await db.prepare(
+    `INSERT INTO users (username, password_hash, is_superuser, business_id, role, title, pin)
+     VALUES ('owner', ?, 1, ?, 'owner', 'Owner', '1234')`
+  ).bind(pw, bizId).run();
+  await db.batch([
+    db.prepare(`INSERT INTO products (business_id, name, category, sku, cost, price, stock) VALUES (?, 'Coca-Cola 500ml', 'Drinks', 'DRK-001', 0.60, 1.00, 48)`).bind(bizId),
+    db.prepare(`INSERT INTO products (business_id, name, category, sku, cost, price, stock) VALUES (?, 'Bread Loaf', 'Bakery', 'BAK-001', 0.85, 1.20, 20)`).bind(bizId),
+    db.prepare(`INSERT INTO products (business_id, name, category, sku, cost, price, stock) VALUES (?, 'Cooking Oil 2L', 'Groceries', 'GRC-001', 3.10, 4.00, 15)`).bind(bizId),
+  ]);
+}
+
+async function getAuthUser(request, db, secret) {
+  const auth = request.headers.get('Authorization') || '';
+  if (!auth.startsWith('Bearer ')) return null;
+  const payload = await verifyJwt(auth.slice(7), secret);
+  if (!payload || !payload.uid) return null;
+  const user = await db.prepare('SELECT * FROM users WHERE id = ? AND is_active = 1').bind(payload.uid).first();
+  if (!user) return null;
+  const business = await db.prepare('SELECT * FROM businesses WHERE id = ?').bind(user.business_id).first();
+  if (!business) return null;
+  return { user, business };
+}
+
+const cleanOpt = (v) => { const s = String(v ?? '').trim(); return s ? s : null; };
+
+export async function onRequest(context) {
+  const { request, env, params } = context;
+  const db = env.DB;
+  if (!db) return err("D1 database binding 'DB' is missing. Add it in Cloudflare Pages Settings -> Bindings.", 500);
+
+  const secret = env.JWT_SECRET || 'modern-pos-cloudflare-secret-key';
+  const method = request.method.toUpperCase();
+  const rawPath = Array.isArray(params.path) ? params.path.join('/') : (params.path || '');
+  const path = '/' + rawPath.replace(/^\/+|\/+$/g, '');
+  const url = new URL(request.url);
+  const body = ['POST', 'PUT', 'PATCH'].includes(method) ? await request.json().catch(() => ({})) : {};
+
+  try {
+    if (path === '/token' && method === 'POST') {
+      await ensureSeeded(db);
+      const username = String(body.username || '').trim();
+      const password = String(body.password || '');
+      const u = await db.prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND is_active = 1').bind(username).first();
+      if (!u || !(await verifyPassword(password, u.password_hash))) {
+        return err('Invalid username or password.', 401);
+      }
+      const access = await signJwt({ uid: u.id, type: 'access' }, secret, 60 * 60 * 24);
+      const refresh = await signJwt({ uid: u.id, type: 'refresh' }, secret, 60 * 60 * 24 * 30);
+      return json({ access, refresh });
+    }
+
+    if (path === '/token/refresh' && method === 'POST') {
+      const payload = await verifyJwt(String(body.refresh || ''), secret);
+      if (!payload || !payload.uid) return err('Invalid refresh token.', 401);
+      const access = await signJwt({ uid: payload.uid, type: 'access' }, secret, 60 * 60 * 24);
+      return json({ access });
+    }
+
+    if (path === '/register' && method === 'POST') {
+      await ensureSeeded(db);
+      const bName = String(body.business_name || '').trim();
+      const username = String(body.username || '').trim();
+      const password = String(body.password || '');
+      const currency = String(body.currency || 'USD').trim().slice(0, 8) || 'USD';
+      const pin = String(body.pin || '1234').trim().slice(0, 8) || '1234';
+      if (!bName || !username || password.length < 4) return err('Business name, username, and password (min 4 chars) are required.');
+      const exists = await db.prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?)').bind(username).first();
+      if (exists) return err('That username is already taken. Try another.');
+      const trialEnd = addDays(todayStr(), 14);
+      const biz = await db.prepare(
+        `INSERT INTO businesses (name, currency, plan, is_active, paid_until) VALUES (?, ?, 'monthly', 1, ?)`
+      ).bind(bName, currency, trialEnd).run();
+      const pw = await hashPassword(password);
+      await db.prepare(
+        `INSERT INTO users (username, password_hash, is_superuser, business_id, role, title, pin) VALUES (?, ?, 0, ?, 'owner', 'Owner', ?)`
+      ).bind(username, pw, biz.meta.last_row_id, pin).run();
+      return json({ business: bName, username }, 201);
+    }
+
+    const ctx = await getAuthUser(request, db, secret);
+    if (!ctx) return err('Authentication credentials were not provided.', 401);
+    const { user: me, business: b } = ctx;
+    const perms = resolvePerms(me);
+    const sub = subStatus(b);
+    const checkActive = () => { if (!me.is_superuser && sub.locked) throw { status: 403, msg: 'Subscription expired or suspended. Please renew to continue.' }; };
+    const checkPerm = (p) => { checkActive(); if (!perms[p]) throw { status: 403, msg: `You do not have permission for: ${p}.` }; };
+
+    if (path === '/bootstrap' && method === 'GET') {
+      let products = [];
+      if (!sub.locked || me.is_superuser) {
+        const res = await db.prepare('SELECT * FROM products WHERE business_id = ? ORDER BY name').bind(b.id).all();
+        products = res.results.map((p) => {
+          const item = { id: p.id, name: p.name, category: p.category, sku: p.sku, barcode: p.barcode, price: p.price, stock: p.stock, low_stock_threshold: p.low_stock_threshold };
+          if (perms.costs) item.cost = p.cost;
+          return item;
+        });
+      }
+      return json({
+        role: me.role,
+        title: me.title || me.role,
+        is_superuser: Boolean(me.is_superuser),
+        permissions: perms,
+        subscription: sub,
+        username: me.username,
+        business: {
+          id: b.id, name: b.name, address: b.address, phone: b.phone,
+          currency: b.currency, secondary_currency: b.secondary_currency,
+          exchange_rate: Number(b.exchange_rate), tax_rate: Number(b.tax_rate), footer: b.footer,
+        },
+        products,
+      });
+    }
+
+    if (path === '/settings' && method === 'PUT') {
+      checkPerm('settings');
+      await db.prepare(
+        `UPDATE businesses SET name=?, address=?, phone=?, currency=?, secondary_currency=?, exchange_rate=?, tax_rate=?, footer=? WHERE id=?`
+      ).bind(
+        String(body.name || b.name).trim(), String(body.address ?? b.address).trim(),
+        String(body.phone ?? b.phone).trim(), String(body.currency || b.currency).trim().slice(0, 8),
+        String(body.secondary_currency ?? b.secondary_currency).trim().slice(0, 8),
+        Number(body.exchange_rate ?? b.exchange_rate), Number(body.tax_rate ?? b.tax_rate),
+        String(body.footer ?? b.footer).trim(), b.id
+      ).run();
+      return json({ ok: true });
+    }
+
+    if (path === '/settings/rate' && method === 'POST') {
+      checkActive();
+      if (!perms.refunds && !perms.settings) return err('Not allowed to change exchange rate.', 403);
+      const rate = Number(body.exchange_rate);
+      if (!rate || rate <= 0) return err('Exchange rate must be a positive number.');
+      const sec = String(body.secondary_currency || b.secondary_currency).trim().slice(0, 8);
+      await db.prepare('UPDATE businesses SET exchange_rate=?, secondary_currency=? WHERE id=?').bind(rate, sec, b.id).run();
+      return json({ exchange_rate: rate, secondary_currency: sec });
+    }
+
+    if (path === '/products' && method === 'POST') {
+      checkPerm('inventory');
+      try {
+        const res = await db.prepare(
+          `INSERT INTO products (business_id, name, category, sku, barcode, cost, price, stock, low_stock_threshold)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          b.id, String(body.name || '').trim(), String(body.category || 'General').trim() || 'General',
+          cleanOpt(body.sku), cleanOpt(body.barcode), Number(body.cost || 0), Number(body.price || 0),
+          parseInt(body.stock || 0, 10), parseInt(body.low_stock_threshold ?? 5, 10)
+        ).run();
+        return json({ id: res.meta.last_row_id }, 201);
+      } catch {
+        return err('A product with that SKU or barcode already exists.');
+      }
+    }
+
+    if (path === '/products/import' && method === 'POST') {
+      checkPerm('inventory');
+      const lines = String(body.csv || '').trim().split(/\r?\n/);
+      if (lines.length < 2) return err('CSV content is empty.');
+      const headers = lines[0].split(',').map((h) => h.trim().toLowerCase());
+      let created = 0, updated = 0; const errors = [];
+      for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].split(',').map((c) => c.trim());
+        const row = Object.fromEntries(headers.map((h, idx) => [h, cols[idx] || '']));
+        if (!row.name) { errors.push(`Row ${i + 1}: missing name`); continue; }
+        const sku = cleanOpt(row.sku), barcode = cleanOpt(row.barcode);
+        const existing = sku ? await db.prepare('SELECT id FROM products WHERE business_id=? AND sku=?').bind(b.id, sku).first() : null;
+        if (existing) {
+          await db.prepare('UPDATE products SET name=?, category=?, barcode=?, cost=?, price=?, stock=?, low_stock_threshold=? WHERE id=?')
+            .bind(row.name, row.category || 'General', barcode, Number(row.cost || 0), Number(row.price || 0), parseInt(row.stock || 0, 10), parseInt(row.low_stock_threshold || 5, 10), existing.id).run();
+          updated++;
+        } else {
+          try {
+            await db.prepare('INSERT INTO products (business_id, name, category, sku, barcode, cost, price, stock, low_stock_threshold) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+              .bind(b.id, row.name, row.category || 'General', sku, barcode, Number(row.cost || 0), Number(row.price || 0), parseInt(row.stock || 0, 10), parseInt(row.low_stock_threshold || 5, 10)).run();
+            created++;
+          } catch { errors.push(`Row ${i + 1}: duplicate SKU/barcode`); }
+        }
+      }
+      return json({ created, updated, errors: errors.slice(0, 10) });
+    }
+
+    const prodMatch = path.match(/^\/products\/(\d+)(\/restock)?$/);
+    if (prodMatch) {
+      checkPerm('inventory');
+      const pid = Number(prodMatch[1]);
+      const p = await db.prepare('SELECT * FROM products WHERE id=? AND business_id=?').bind(pid, b.id).first();
+      if (!p) return err('Product not found.');
+      if (prodMatch[2] === '/restock' && method === 'POST') {
+        const qty = parseInt(body.qty || 0, 10);
+        if (qty < 1) return err('Quantity must be at least 1.');
+        const unitCost = body.unit_cost !== undefined && body.unit_cost !== '' ? Number(body.unit_cost) : Number(p.cost);
+        await db.batch([
+          db.prepare('INSERT INTO stock_receipts (business_id, product_id, received_by, qty, unit_cost, supplier, note, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+            .bind(b.id, pid, me.id, qty, unitCost, String(body.supplier || ''), String(body.note || ''), new Date().toISOString()),
+          db.prepare('UPDATE products SET stock = stock + ?, cost = ? WHERE id = ?').bind(qty, unitCost, pid),
+        ]);
+        return json({ id: pid, stock: p.stock + qty, cost: unitCost });
+      }
+      if (method === 'DELETE') {
+        const used = await db.prepare('SELECT id FROM sale_items WHERE product_id=? LIMIT 1').bind(pid).first();
+        if (used) return err('Cannot delete a product that already has sales history.');
+        await db.prepare('DELETE FROM products WHERE id=?').bind(pid).run();
+        return json({ deleted: pid });
+      }
+      if (method === 'PUT') {
+        try {
+          await db.prepare('UPDATE products SET name=?, category=?, sku=?, barcode=?, cost=?, price=?, stock=?, low_stock_threshold=? WHERE id=?')
+            .bind(String(body.name || '').trim(), String(body.category || 'General').trim() || 'General', cleanOpt(body.sku), cleanOpt(body.barcode), Number(body.cost || 0), Number(body.price || 0), parseInt(body.stock || 0, 10), parseInt(body.low_stock_threshold ?? 5, 10), pid).run();
+          return json({ id: pid });
+        } catch { return err('Another product already uses that SKU or barcode.'); }
+      }
+    }
+
+    if (path === '/sales' && method === 'POST') {
+      checkPerm('pos');
+      const old = await db.prepare('SELECT id, business_id FROM sales WHERE id=?').bind(body.id).first();
+      if (old) {
+        if (old.business_id !== b.id) return err('Forbidden', 403);
+        return json({ id: old.id });
+      }
+      const items = body.items || [];
+      if (!items.length) return err('Sale must include at least one item.');
+      let subtotal = 0, mismatch = 0;
+      const stmts = [];
+      const itemRows = [];
+      for (const it of items) {
+        const p = await db.prepare('SELECT * FROM products WHERE id=? AND business_id=?').bind(it.product, b.id).first();
+        if (!p) return err('Unknown product.');
+        const qty = parseInt(it.qty, 10), price = Number(it.price);
+        subtotal += price * qty;
+        if (price !== Number(p.price)) mismatch = 1;
+        itemRows.push({ pid: p.id, qty, price, cost: Number(p.cost) });
+      }
+      const discount = Number(body.discount || 0);
+      const total = Math.max(0, subtotal - discount);
+      stmts.push(
+        db.prepare('INSERT INTO sales (id, business_id, cashier_id, method, discount, total, price_mismatch, sold_at, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .bind(body.id, b.id, me.id, body.method, discount, total, mismatch, body.sold_at, new Date().toISOString())
+      );
+      for (const r of itemRows) {
+        stmts.push(db.prepare('INSERT INTO sale_items (sale_id, product_id, qty, price, cost) VALUES (?, ?, ?, ?, ?)').bind(body.id, r.pid, r.qty, r.price, r.cost));
+        stmts.push(db.prepare('UPDATE products SET stock = stock - ? WHERE id = ?').bind(r.qty, r.pid));
+      }
+      await db.batch(stmts);
+      return json({ id: body.id }, 201);
+    }
+
+    const refundMatch = path.match(/^\/sales\/([^/]+)\/refund$/);
+    if (refundMatch && method === 'POST') {
+      checkActive();
+      const saleId = refundMatch[1];
+      const pin = String(body.pin || '').trim(), reason = String(body.reason || '').trim();
+      if (!reason) return err('Please enter a reason for the refund.');
+      const cands = (await db.prepare('SELECT * FROM users WHERE business_id=? AND pin=? AND is_active=1').bind(b.id, pin).all()).results;
+      const approver = cands.find((c) => resolvePerms(c).refunds);
+      if (!approver) return err('Invalid PIN or user lacks refund permission.', 403);
+      const sale = await db.prepare('SELECT * FROM sales WHERE id=? AND business_id=?').bind(saleId, b.id).first();
+      if (!sale) return err('Sale not found.');
+      if (sale.is_refunded) return err('This sale was already refunded.');
+      const items = (await db.prepare('SELECT * FROM sale_items WHERE sale_id=?').bind(saleId).all()).results;
+      const stmts = items.map((i) => db.prepare('UPDATE products SET stock = stock + ? WHERE id = ?').bind(i.qty, i.product_id));
+      stmts.push(db.prepare('UPDATE sales SET is_refunded=1, refund_reason=?, refunded_by=?, refunded_at=? WHERE id=?').bind(reason, approver.id, new Date().toISOString(), saleId));
+      await db.batch(stmts);
+      return json({ id: saleId, is_refunded: true });
+    }
+
+    if (path === '/shifts') {
+      checkPerm('pos');
+      if (method === 'GET') {
+        const active = await db.prepare('SELECT * FROM shifts WHERE business_id=? AND cashier_id=? AND closed_at IS NULL').bind(b.id, me.id).first();
+        let activeOut = null;
+        if (active) {
+          const cs = (await db.prepare(`SELECT COALESCE(SUM(total), 0) as s FROM sales WHERE business_id=? AND cashier_id=? AND method='Cash' AND is_refunded=0 AND sold_at >= ?`)
+            .bind(b.id, me.id, active.opened_at).first('s')) || 0;
+          activeOut = {
+            id: active.id, opened_at: active.opened_at, opening_float: active.opening_float,
+            cash_in: active.cash_in, cash_out: active.cash_out, cash_sales: cs,
+            expected_cash: active.opening_float + cs + active.cash_in - active.cash_out,
+          };
+        }
+        const hist = (await db.prepare(
+          `SELECT s.*, u.username as cashier FROM shifts s JOIN users u ON s.cashier_id=u.id
+           WHERE s.business_id=? AND s.closed_at IS NOT NULL ORDER BY s.closed_at DESC LIMIT 15`
+        ).bind(b.id).all()).results;
+        return json({
+          active: activeOut,
+          history: hist.map((s) => ({
+            id: s.id, cashier: s.cashier, opened_at: s.opened_at, closed_at: s.closed_at,
+            opening_float: s.opening_float, expected_cash: s.expected_cash || 0,
+            counted_cash: s.counted_cash || 0, variance: (s.counted_cash || 0) - (s.expected_cash || 0), notes: s.notes,
+          })),
+        });
+      }
+      if (method === 'POST') {
+        const action = body.action;
+        if (action === 'open') {
+          const exists = await db.prepare('SELECT id FROM shifts WHERE business_id=? AND cashier_id=? AND closed_at IS NULL').bind(b.id, me.id).first();
+          if (exists) return err('You already have an open shift.');
+          const res = await db.prepare('INSERT INTO shifts (business_id, cashier_id, opened_at, opening_float) VALUES (?, ?, ?, ?)')
+            .bind(b.id, me.id, new Date().toISOString(), Number(body.opening_float || 0)).run();
+          return json({ id: res.meta.last_row_id }, 201);
+        }
+        const active = await db.prepare('SELECT * FROM shifts WHERE business_id=? AND cashier_id=? AND closed_at IS NULL').bind(b.id, me.id).first();
+        if (!active) return err('No active shift found.');
+        if (action === 'cash_in' || action === 'cash_out') {
+          const amt = Number(body.amount || 0);
+          if (amt <= 0) return err('Amount must be greater than 0.');
+          const note = body.note ? `${active.notes ? active.notes + '\n' : ''}${action.toUpperCase()} ${amt}: ${body.note}` : active.notes;
+          const col = action === 'cash_in' ? 'cash_in' : 'cash_out';
+          await db.prepare(`UPDATE shifts SET ${col} = ${col} + ?, notes = ? WHERE id = ?`).bind(amt, note, active.id).run();
+          return json({ ok: true });
+        }
+        if (action === 'close') {
+          const counted = Number(body.counted_cash || 0);
+          const cs = (await db.prepare(`SELECT COALESCE(SUM(total), 0) as s FROM sales WHERE business_id=? AND cashier_id=? AND method='Cash' AND is_refunded=0 AND sold_at >= ?`)
+            .bind(b.id, me.id, active.opened_at).first('s')) || 0;
+          const expected = active.opening_float + cs + active.cash_in - active.cash_out;
+          await db.prepare('UPDATE shifts SET expected_cash=?, counted_cash=?, closed_at=? WHERE id=?').bind(expected, counted, new Date().toISOString(), active.id).run();
+          return json({ expected_cash: expected, counted_cash: counted });
+        }
+        return err('Unknown shift action.');
+      }
+    }
+
+    if (path === '/reports/daily' && method === 'GET') {
+      checkPerm('reports');
+      const reportDate = url.searchParams.get('date') || todayStr();
+      const salesRows = (await db.prepare(
+        `SELECT s.*, u.username as cashier FROM sales s JOIN users u ON s.cashier_id=u.id
+         WHERE s.business_id=? AND substr(s.sold_at, 1, 10)=? ORDER BY s.sold_at DESC`
+      ).bind(b.id, reportDate).all()).results;
+      const itemsRows = (await db.prepare(
+        `SELECT si.* FROM sale_items si JOIN sales s ON si.sale_id=s.id WHERE s.business_id=? AND substr(s.sold_at, 1, 10)=?`
+      ).bind(b.id, reportDate).all()).results;
+      const receiptsRows = (await db.prepare(
+        `SELECT product_id, SUM(qty) as qty FROM stock_receipts WHERE business_id=? AND substr(received_at, 1, 10)=? GROUP BY product_id`
+      ).bind(b.id, reportDate).all()).results;
+
+      const itemsBySale = {};
+      for (const it of itemsRows) { (itemsBySale[it.sale_id] ||= []).push(it); }
+      const restockedMap = Object.fromEntries(receiptsRows.map((r) => [r.product_id, r.qty]));
+      const soldMap = {};
+      let revenue = 0, totalCost = 0, itemsSold = 0, activeCount = 0;
+      const byMethod = {};
+
+      const salesList = salesRows.map((s) => {
+        const sItems = itemsBySale[s.id] || [];
+        const sQty = sItems.reduce((a, i) => a + i.qty, 0);
+        if (!s.is_refunded) {
+          activeCount++; revenue += s.total; itemsSold += sQty;
+          byMethod[s.method] = (byMethod[s.method] || 0) + s.total;
+          for (const i of sItems) { totalCost += i.cost * i.qty; soldMap[i.product_id] = (soldMap[i.product_id] || 0) + i.qty; }
+        }
+        return { id: s.id, ref: s.id.slice(0, 8), sold_at: s.sold_at, method: s.method, cashier: s.cashier, discount: s.discount, total: s.total, item_count: sQty, is_refunded: Boolean(s.is_refunded), refund_reason: s.refund_reason };
+      });
+
+      const prods = (await db.prepare('SELECT * FROM products WHERE business_id=? ORDER BY name').bind(b.id).all()).results;
+      let totalRetail = 0, totalCostVal = 0, lowCount = 0;
+      const stockList = prods.map((p) => {
+        const soldToday = soldMap[p.id] || 0, restockedToday = restockedMap[p.id] || 0;
+        const retailVal = p.price * Math.max(p.stock, 0), costVal = p.cost * Math.max(p.stock, 0);
+        totalRetail += retailVal; totalCostVal += costVal;
+        const isLow = p.stock <= p.low_stock_threshold;
+        if (isLow) lowCount++;
+        const row = { id: p.id, name: p.name, category: p.category, sku: p.sku || '—', stock: p.stock, low_stock_threshold: p.low_stock_threshold, sold_today: soldToday, restocked_today: restockedToday, opening_stock: p.stock + soldToday - restockedToday, price: p.price, retail_value: retailVal, is_low: isLow };
+        if (perms.costs) { row.cost = p.cost; row.cost_value = costVal; }
+        return row;
+      });
+
+      const summary = { revenue, sales_count: activeCount, items_sold: itemsSold, by_method: byMethod, total_retail_value: totalRetail, low_stock_count: lowCount };
+      if (perms.costs) { summary.cost = totalCost; summary.gross_profit = revenue - totalCost; summary.total_cost_value = totalCostVal; }
+      return json({ date: reportDate, role: me.role, summary, sales: salesList, stock: stockList });
+    }
+
+    if (path === '/staff') {
+      checkPerm('settings');
+      if (method === 'GET') {
+        const rows = (await db.prepare('SELECT * FROM users WHERE business_id=? AND is_active=1 ORDER BY id').bind(b.id).all()).results;
+        return json(rows.map((u) => ({ id: u.id, username: u.username, role: u.role, title: u.title || u.role, pin: u.pin, permissions: resolvePerms(u) })));
+      }
+      if (method === 'POST') {
+        const username = String(body.username || '').trim(), password = String(body.password || '');
+        if (!username || password.length < 4) return err('Username and password (min 4 chars) are required.');
+        const exists = await db.prepare('SELECT id FROM users WHERE LOWER(username)=LOWER(?)').bind(username).first();
+        if (exists) return err('That username is already taken.');
+        const cleanPerms = Object.fromEntries(ALL_PERMS.map((k) => [k, Boolean((body.permissions || {})[k])]));
+        const pw = await hashPassword(password);
+        const res = await db.prepare('INSERT INTO users (username, password_hash, is_superuser, business_id, role, title, permissions, pin) VALUES (?, ?, 0, ?, ?, ?, ?, ?)')
+          .bind(username, pw, b.id, 'staff', String(body.title || 'Staff').slice(0, 60), JSON.stringify(cleanPerms), String(body.pin || '1234').slice(0, 8)).run();
+        return json({ id: res.meta.last_row_id, username, title: body.title || 'Staff' }, 201);
+      }
+    }
+
+    const staffMatch = path.match(/^\/staff\/(\d+)$/);
+    if (staffMatch && method === 'DELETE') {
+      checkPerm('settings');
+      const sid = Number(staffMatch[1]);
+      const target = await db.prepare('SELECT * FROM users WHERE id=? AND business_id=?').bind(sid, b.id).first();
+      if (!target) return err('Staff member not found.');
+      if (target.role === 'owner' || target.id === me.id) return err('Cannot delete the main Owner account.');
+      await db.prepare('UPDATE users SET is_active=0 WHERE id=?').bind(sid).run();
+      return json({ deleted: sid });
+    }
+
+    if (path === '/admin/businesses' && method === 'GET') {
+      if (!me.is_superuser) return err('Super-Admin access only.', 403);
+      const rows = (await db.prepare(
+        `SELECT b.*, (SELECT COUNT(*) FROM users u WHERE u.business_id=b.id AND u.is_active=1) as staff_count FROM businesses b ORDER BY b.id`
+      ).all()).results;
+      return json(rows.map((row) => ({ id: row.id, name: row.name, phone: row.phone, staff_count: row.staff_count, ...subStatus(row) })));
+    }
+
+    const adminMatch = path.match(/^\/admin\/businesses\/(\d+)$/);
+    if (adminMatch && method === 'POST') {
+      if (!me.is_superuser) return err('Super-Admin access only.', 403);
+      const bid = Number(adminMatch[1]);
+      const target = await db.prepare('SELECT * FROM businesses WHERE id=?').bind(bid).first();
+      if (!target) return err('Business not found.');
+      const action = body.action;
+      if (action === 'extend') {
+        const days = parseInt(body.days || 30, 10);
+        const base = target.paid_until && target.paid_until > todayStr() ? target.paid_until : todayStr();
+        const nextDate = addDays(base, days);
+        await db.prepare(`UPDATE businesses SET plan='monthly', is_active=1, paid_until=? WHERE id=?`).bind(nextDate, bid).run();
+      } else if (action === 'toggle_active') {
+        await db.prepare('UPDATE businesses SET is_active=? WHERE id=?').bind(target.is_active ? 0 : 1, bid).run();
+      } else if (action === 'set_plan') {
+        const plan = body.plan === 'lifetime' ? 'lifetime' : 'monthly';
+        const nextDate = plan === 'monthly' && !target.paid_until ? addDays(todayStr(), 30) : target.paid_until;
+        await db.prepare('UPDATE businesses SET plan=?, paid_until=? WHERE id=?').bind(plan, nextDate, bid).run();
+      } else {
+        return err('Unknown admin action.');
+      }
+      const updated = await db.prepare('SELECT * FROM businesses WHERE id=?').bind(bid).first();
+      return json({ id: bid, ...subStatus(updated) });
+    }
+
+    return err(`Not found: ${path}`, 404);
+  } catch (e) {
+    if (e && e.status) return err(e.msg, e.status);
+    return err(e?.message || 'Internal server error', 500);
+  }
+}
