@@ -1,3 +1,4 @@
+import { TrendingUp } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react'
 import {
   Camera, LogOut, Minus, Plus, Printer, MessageCircle, ShoppingCart, BarChart3,
