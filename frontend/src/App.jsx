@@ -47,7 +47,7 @@ export default function App() {
   const [discType, setDiscType] = useState('fixed')
   const [discVal, setDiscVal] = useState('')
   const [query, setQuery] = useState('')
-  const [cat, setCat] = useState('All')
+  const [cat, setCat] = useState('Top Sellers')
   const [method, setMethod] = useState('Cash')
   const [given, setGiven] = useState('')
   const [receipt, setReceipt] = useState()
@@ -293,11 +293,15 @@ export default function App() {
   }
   const rate = Number(shop.exchange_rate || 0)
   const lowItems = data.products.filter(p => p.stock <= (p.low_stock_threshold ?? 5))
-  const categories = ['All', ...new Set(data.products.map(p => p.category || 'General'))]
-  const shown = data.products.filter(p =>
-    (cat === 'All' || (p.category || 'General') === cat) &&
-    `${p.name} ${p.sku || ''} ${p.barcode || ''}`.toLowerCase().includes(query.toLowerCase())
-  )
+  const categories = ['Top Sellers', ...new Set(data.products.map(p => p.category || 'General')), 'All']
+  const q = query.trim().toLowerCase()
+  const shown = q
+    ? data.products.filter(p =>
+        `${p.name} ${p.sku || ''} ${p.barcode || ''}`.toLowerCase().includes(q)
+      )
+    : cat === 'Top Sellers'
+      ? [...data.products].sort((a, b) => (b.sold_qty || 0) - (a.sold_qty || 0)).slice(0, 12)
+      : data.products.filter(p => cat === 'All' || (p.category || 'General') === cat)
 
   const receiptText = receipt && [
     shop.name.toUpperCase(), shop.address, shop.phone,

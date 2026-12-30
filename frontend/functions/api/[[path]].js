@@ -187,9 +187,9 @@ export async function onRequest(context) {
     if (path === '/bootstrap' && method === 'GET') {
       let products = [];
       if (!sub.locked || me.is_superuser) {
-        const res = await db.prepare('SELECT * FROM products WHERE business_id = ? ORDER BY name').bind(b.id).all();
+        const res = await db.prepare('SELECT p.*, COALESCE(SUM(CASE WHEN s.is_refunded = 0 OR s.is_refunded IS NULL THEN si.qty ELSE 0 END), 0) AS sold_qty FROM products p LEFT JOIN sale_items si ON si.product_id = p.id LEFT JOIN sales s ON s.id = si.sale_id WHERE p.business_id = ? GROUP BY p.id ORDER BY sold_qty DESC, p.name ASC').bind(b.id).all();
         products = res.results.map((p) => {
-          const item = { id: p.id, name: p.name, category: p.category, sku: p.sku, barcode: p.barcode, price: p.price, stock: p.stock, low_stock_threshold: p.low_stock_threshold };
+          const item = { id: p.id, name: p.name, category: p.category, sku: p.sku, barcode: p.barcode, price: p.price, stock: p.stock, low_stock_threshold: p.low_stock_threshold, sold_qty: Number(p.sold_qty || 0) };
           if (perms.costs) item.cost = p.cost;
           return item;
         });
