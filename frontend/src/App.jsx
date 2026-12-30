@@ -231,7 +231,9 @@ export default function App() {
       <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4 dark:bg-slate-950">
         <div className="card w-full max-w-sm space-y-4 p-6">
           <div>
-            <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Modern POS</h1>
+            <img src="/icon-192.png" alt="LOA POS" className="w-16 h-16 mb-3 rounded-xl object-cover shadow-lg" />
+        <h1 className="text-2xl font-bold text-slate-900 dark:text-white">LOA POS</h1>
+        <p className="text-xs text-emerald-400 italic font-medium mb-2">by LOA TECH STUDIOS</p>
             <p className="text-sm text-slate-500">{authMode === 'login' ? 'Sign in to open your till' : 'Create your free business workspace'}</p>
           </div>
           {authMode === 'login' ? (

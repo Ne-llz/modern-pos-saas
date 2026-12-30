@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ShieldCheck, CalendarPlus, Ban, CheckCircle2, Infinity as InfinityIcon, RefreshCw, MessageCircle } from 'lucide-react'
 import { fetchAdminBusinesses, adminBusinessAction } from './db'
 
@@ -67,8 +67,8 @@ export default function AdminView() {
   const whatsappLink = b => {
     const cleanPhone = (b.phone || '').replace(/[^\d]/g, '')
     const text = b.status === 'expired'
-      ? `Hi ${b.name}, your Modern POS subscription expired on ${b.paid_until}. Please renew so we can reactivate your till right away.`
-      : `Hi ${b.name}, friendly reminder that your Modern POS subscription is due on ${b.paid_until} (${b.days_left} day(s) left). Reply here once paid to extend for 30 days!`
+      ? `Hi ${b.name}, your LOA POS subscription expired on ${b.paid_until}. Please renew so we can reactivate your till right away.`
+      : `Hi ${b.name}, friendly reminder that your LOA POS subscription is due on ${b.paid_until} (${b.days_left} day(s) left). Reply here once paid to extend for 30 days!`
     return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(text)}`
   }
 
