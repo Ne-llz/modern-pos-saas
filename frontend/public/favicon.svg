@@ -1,8 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#0f172a"/>
-  <rect x="24" y="24" width="464" height="464" rx="92" fill="none" stroke="#10b981" stroke-width="16" stroke-opacity="0.35"/>
-  <rect x="116" y="276" width="60" height="120" rx="14" fill="#10b981" fill-opacity="0.55"/>
-  <rect x="226" y="206" width="60" height="190" rx="14" fill="#10b981" fill-opacity="0.8"/>
-  <rect x="336" y="126" width="60" height="270" rx="14" fill="#10b981"/>
-  <circle cx="146" cy="186" r="24" fill="#34d399"/>
+  <defs>
+    <linearGradient id="gBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="gGreen" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="120" fill="#0f172a"/>
+  <!-- Circular outer interlocking ring -->
+  <circle cx="256" cy="235" r="145" fill="none" stroke="url(#gBlue)" stroke-width="36"/>
+  <!-- Inner L and O geometric weave -->
+  <path d="M140 135 L140 335 L245 335" fill="none" stroke="url(#gBlue)" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Interlocking A chevron -->
+  <path d="M190 335 L256 160 L322 335" fill="none" stroke="url(#gGreen)" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M220 255 L292 255" fill="none" stroke="url(#gGreen)" stroke-width="28" stroke-linecap="round"/>
+  <!-- POS Checkout Accent -->
+  <circle cx="360" cy="150" r="18" fill="#34d399"/>
 </svg>
