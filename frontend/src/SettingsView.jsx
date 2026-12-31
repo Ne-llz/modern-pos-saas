@@ -84,6 +84,14 @@ export default function SettingsView({ business, currentUser, subscription, role
             <div><label className="text-xs text-slate-500">Exchange Rate</label><input className="field" type="number" step="0.01" value={form.exchange_rate ?? 0} onChange={e => setForm({ ...form, exchange_rate: e.target.value })} /></div>
           </div>
           <div><label className="text-xs text-slate-500">Receipt Footer Message</label><input className="field" value={form.footer || ''} onChange={e => setForm({ ...form, footer: e.target.value })} /></div>
+          <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+            <p className="text-xs font-bold text-emerald-500">Till EcoCash USSD Push (Paynow — Retail & Business)</p>
+            <p className="text-[11px] text-slate-500">Enter your own Paynow Merchant keys so cashiers can push EcoCash PIN prompts straight to customers&apos; phones.</p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <input className="field text-xs" placeholder="Paynow Integration ID" value={form.paynow_id || ''} onChange={e => setForm({ ...form, paynow_id: e.target.value })} />
+              <input className="field text-xs" type="password" placeholder={business.has_paynow ? 'Key saved (leave blank to keep)' : 'Paynow Integration Key'} value={form.paynow_key || ''} onChange={e => setForm({ ...form, paynow_key: e.target.value })} />
+            </div>
+          </div>
           <button className="btn w-full" disabled={busy}><Save size={16} /> Save Settings</button>
         </form>
 

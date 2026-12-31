@@ -14,7 +14,7 @@ import SettingsView from './SettingsView'
 import AdminView from './AdminView'
 import {
   db, get, set, login, sync, saveSale, fetchDailyReport,
-  updateExchangeRate, refundSale, registerBusiness
+  updateExchangeRate, refundSale, registerBusiness, posEcoCashPush, posEcoCashPoll
 } from './db'
 
 const cash = n => Number(n || 0).toFixed(2)
@@ -67,6 +67,15 @@ export default function App() {
   const [refundPin, setRefundPin] = useState('')
   const [refundReason, setRefundReason] = useState('')
   const [refundErr, setRefundErr] = useState('')
+  const [priceCheckMode, setPriceCheckMode] = useState(false)
+  const [priceCheckItem, setPriceCheckItem] = useState(null)
+  const [numpadOpen, setNumpadOpen] = useState(false)
+  const [numBuf, setNumBuf] = useState('')
+  const [qtyMult, setQtyMult] = useState(1)
+  const [ecoPhone, setEcoPhone] = useState('')
+  const [ecoBusy, setEcoBusy] = useState(false)
+  const [ecoMsg, setEcoMsg] = useState('')
+  const [ecoErr, setEcoErr] = useState('')
 
   const search = useRef()
   const busy = useRef(false)
@@ -119,9 +128,42 @@ export default function App() {
     return next
   })
 
+  const handleSelect = p => {
+    if (priceCheckMode) { setPriceCheckItem(p); setQuery(''); return }
+    add(p, qtyMult)
+    if (qtyMult !== 1) setQtyMult(1)
+    setNumBuf('')
+  }
+
   const scan = code => {
     const p = data?.products.find(p => (p.barcode && p.barcode === code) || (p.sku && p.sku.toLowerCase() === code.toLowerCase()))
-    if (p) { add(p); setQuery('') } else setStatus(`No product with code ${code}`)
+    if (p) { handleSelect(p); setQuery('') } else setStatus(`No product with code ${code}`)
+  }
+
+  const pushEcoCash = async () => {
+    if (ecoBusy || !lines.length) return
+    setEcoBusy(true); setEcoErr(''); setEcoMsg('Sending PIN prompt to customer phone...')
+    try {
+      const res = await posEcoCashPush(ecoPhone, total)
+      setEcoMsg(res.instructions || 'Prompt sent! Waiting for customer PIN...')
+      let tries = 0
+      const timer = setInterval(async () => {
+        tries++
+        try {
+          const st = await posEcoCashPoll(res.poll_url)
+          if (st.paid) {
+            clearInterval(timer)
+            setEcoBusy(false); setEcoMsg(''); setEcoPhone('')
+            await pay()
+          } else if (tries >= 24) {
+            clearInterval(timer)
+            setEcoBusy(false); setEcoMsg(''); setEcoErr('Timed out waiting for EcoCash confirmation. You can retry or complete manually.')
+          }
+        } catch {}
+      }, 2500)
+    } catch (ex) {
+      setEcoErr(ex.message); setEcoMsg(''); setEcoBusy(false)
+    }
   }
 
   const lines = Object.entries(cart).map(([id, qty]) => ({ ...data?.products.find(p => p.id === +id), qty })).filter(l => l.id)
@@ -416,12 +458,54 @@ export default function App() {
         {tab === 'pos' && perms.pos && (
           <div className="grid gap-5 lg:grid-cols-[1fr_24rem]">
             <section className="space-y-4">
-              <div className="flex gap-2">
-                <input ref={search} className="field" placeholder="Search product, SKU, or scan barcode (F2)" value={query}
+              <div className="flex flex-wrap gap-2">
+                <input ref={search} className="field flex-1 min-w-[200px]" placeholder={priceCheckMode ? 'PRICE CHECK MODE: Scan or tap any item...' : 'Search product, SKU, or scan barcode (F2)'} value={query}
                   onChange={e => setQuery(e.target.value)}
-                  onKeyDown={e => e.key === 'Enter' && query && (shown.length === 1 ? (add(shown[0]), setQuery('')) : scan(query))} />
+                  onKeyDown={e => e.key === 'Enter' && query && (shown.length === 1 ? (handleSelect(shown[0]), setQuery('')) : scan(query))} />
+                <button type="button" onClick={() => { setPriceCheckMode(m => !m); setPriceCheckItem(null) }}
+                  className={`rounded-xl px-3 py-2 text-xs font-bold transition ${priceCheckMode ? 'bg-amber-500 text-slate-950' : 'btn-ghost'}`}>
+                  {priceCheckMode ? 'Exit Price Check' : 'Price Check'}
+                </button>
+                <button type="button" onClick={() => setNumpadOpen(n => !n)}
+                  className={`rounded-xl px-3 py-2 text-xs font-bold transition ${numpadOpen || qtyMult > 1 ? 'bg-emerald-600 text-white' : 'btn-ghost'}`}>
+                  {qtyMult > 1 ? `QTY ×${qtyMult}` : 'Numpad / QTY'}
+                </button>
                 <button className="btn shrink-0" onClick={() => setCamera(true)}><Camera size={18} /></button>
               </div>
+
+              {priceCheckItem && (
+                <div className="flex items-center justify-between rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3">
+                  <div>
+                    <p className="text-xs font-bold uppercase text-amber-500">Price Enquiry</p>
+                    <p className="text-base font-bold">{priceCheckItem.name}</p>
+                    <p className="text-xs text-slate-500">{priceCheckItem.stock} in stock</p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-2xl font-extrabold text-emerald-500">{shop.currency} {cash(priceCheckItem.price)}</p>
+                    {rate > 0 && <p className="text-xs text-slate-500">{shop.secondary_currency} {cash(priceCheckItem.price * rate)}</p>}
+                  </div>
+                </div>
+              )}
+
+              {numpadOpen && (
+                <div className="card space-y-2 p-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-500">Touch Numpad {qtyMult > 1 && <b className="ml-2 text-emerald-500">Next tap adds ×{qtyMult}</b>}</span>
+                    <span className="font-mono text-base font-bold">{numBuf || '0'}</span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {['7','8','9','QTY','4','5','6','CLR','1','2','3','0'].map(k => (
+                      <button key={k} type="button" onClick={() => {
+                        if (k === 'CLR') { setNumBuf(''); setQtyMult(1) }
+                        else if (k === 'QTY') { const n = parseInt(numBuf, 10); if (n > 0) { setQtyMult(n); setNumBuf('') } }
+                        else setNumBuf(b => (b + k).slice(0, 6))
+                      }} className={`rounded-lg py-2.5 text-sm font-bold ${k === 'QTY' ? 'bg-emerald-600 text-white' : k === 'CLR' ? 'bg-rose-500/20 text-rose-500' : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700'}`}>
+                        {k}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="flex flex-wrap gap-2">
                 {categories.map(c => (
                   <button key={c} onClick={() => setCat(c)}
@@ -432,7 +516,7 @@ export default function App() {
                 {shown.map(p => {
                   const isLow = p.stock <= (p.low_stock_threshold ?? 5); const inCart = cart[p.id] || 0
                   return (
-                    <button key={p.id} onClick={() => add(p)} className={`card relative text-left transition hover:border-emerald-500 ${inCart ? 'ring-2 ring-emerald-500' : ''}`}>
+                    <button key={p.id} onClick={() => handleSelect(p)} className={`card relative text-left transition hover:border-emerald-500 ${inCart ? 'ring-2 ring-emerald-500' : ''}`}>
                       {inCart > 0 && <span className="absolute right-2.5 top-2.5 rounded-full bg-emerald-600 px-2 py-0.5 text-xs font-bold text-white">{inCart}</span>}
                       <span className="block pr-6 text-sm font-semibold">{p.name}</span>
                       <span className="mt-2 block text-lg font-bold text-emerald-600 dark:text-emerald-400">{shop.currency} {cash(p.price)}</span>
@@ -498,13 +582,56 @@ export default function App() {
                 <select className="field" value={method} onChange={e => setMethod(e.target.value)}>
                   {['Cash', 'EcoCash', 'InnBucks', 'Card'].map(m => <option key={m}>{m}</option>)}
                 </select>
-                {method === 'Cash' && <input className="field" type="number" inputMode="decimal" placeholder="Cash received (blank = exact)" value={given} onChange={e => setGiven(e.target.value)} />}
-                {method === 'Cash' && given !== '' && <p className={`text-sm font-semibold ${short ? 'text-rose-500' : 'text-emerald-500'}`}>{short ? 'Still owing:' : 'Change:'} {shop.currency} {cash(Math.abs(given - total))}</p>}
-                <button className="btn w-full py-3 text-base" disabled={!lines.length || short} onClick={pay}>Complete Sale (F9)</button>
+                {method === 'Cash' && (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {[{ l: 'Exact', v: total }, { l: '$5', v: 5 }, { l: '$10', v: 10 }, { l: '$20', v: 20 }, { l: '$50', v: 50 }].map(q => (
+                        <button key={q.l} type="button" onClick={() => setGiven(String(q.v))}
+                          className="rounded-lg bg-slate-100 py-1.5 text-xs font-bold hover:bg-emerald-600 hover:text-white dark:bg-slate-800">
+                          {q.l}
+                        </button>
+                      ))}
+                    </div>
+                    <input className="field" type="number" inputMode="decimal" placeholder="Cash received (blank = exact)" value={given} onChange={e => setGiven(e.target.value)} />
+                    {given !== '' && (
+                      <div className={`rounded-xl p-2.5 text-center ${short ? 'bg-rose-500/15 text-rose-500' : 'bg-emerald-500/15 text-emerald-500'}`}>
+                        <span className="block text-[11px] font-bold uppercase">{short ? 'Still Owing' : 'Change Due'}</span>
+                        <span className="text-2xl font-black">{shop.currency} {cash(Math.abs(given - total))}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {method === 'EcoCash' && (
+                  <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-2.5">
+                    {shop.has_paynow && (sub?.tier === 'retail' || sub?.tier === 'business' || sub?.plan === 'lifetime' || data.is_superuser) ? (
+                      <>
+                        <div className="flex gap-1.5">
+                          <input className="field py-1.5 text-xs" type="tel" placeholder="Customer EcoCash (077...)" value={ecoPhone} onChange={e => setEcoPhone(e.target.value)} />
+                          <button type="button" disabled={ecoBusy || !lines.length || !ecoPhone} onClick={pushEcoCash}
+                            className="btn shrink-0 px-3 py-1.5 text-xs">
+                            {ecoBusy ? 'Waiting...' : 'Send PIN'}
+                          </button>
+                        </div>
+                        {ecoMsg && <p className="text-xs text-emerald-500">{ecoMsg}</p>}
+                        {ecoErr && <p className="text-xs text-rose-500">{ecoErr}</p>}
+                      </>
+                    ) : (
+                      <p className="text-[11px] text-slate-500">
+                        Tip: Add your Paynow keys in Settings (Retail/Business plan) to send instant EcoCash PIN prompts to customers&apos; phones.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <button className="btn w-full py-3 text-base" disabled={!lines.length || short || ecoBusy} onClick={pay}>Complete Sale (F9)</button>
 
                 {receipt && (
                   <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3">
-                    <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">Sale saved! Change: {shop.currency} {cash(receipt.paid - receipt.total)}</p>
+                    <div className="rounded-lg bg-emerald-600 py-2 text-center text-white">
+                      <span className="block text-[10px] font-bold uppercase opacity-90">Sale Saved • Change</span>
+                      <span className="text-2xl font-black">{shop.currency} {cash(receipt.paid - receipt.total)}</span>
+                    </div>
                     <div className="flex flex-wrap gap-2">
                       <select className="rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-800" value={width} onChange={e => setWidth(+e.target.value)}>
                         <option value={58}>58mm</option><option value={80}>80mm</option>

@@ -186,3 +186,14 @@ export async function verifyBillingPayment(reference) {
   if (!r.ok) throw new Error(await parseError(r, 'Could not verify payment.'))
   return r.json()
 }
+export async function posEcoCashPush(phone, amount) {
+  const r = await api('/api/pos/ecocash-push/', { phone, amount }, 'POST')
+  if (!r.ok) throw new Error(await parseError(r, 'Could not send EcoCash prompt.'))
+  return r.json()
+}
+
+export async function posEcoCashPoll(poll_url) {
+  const r = await api('/api/pos/ecocash-poll/', { poll_url }, 'POST')
+  if (!r.ok) throw new Error(await parseError(r, 'Could not check EcoCash status.'))
+  return r.json()
+}

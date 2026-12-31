@@ -280,7 +280,7 @@ export async function onRequest(context) {
         business: {
           id: b.id, name: b.name, address: b.address, phone: b.phone,
           currency: b.currency, secondary_currency: b.secondary_currency,
-          exchange_rate: Number(b.exchange_rate), tax_rate: Number(b.tax_rate), footer: b.footer,
+          exchange_rate: Number(b.exchange_rate), tax_rate: Number(b.tax_rate), footer: b.footer, paynow_id: b.paynow_id || '', has_paynow: Boolean(b.paynow_id && b.paynow_key),
         },
         products,
       });
@@ -400,16 +400,67 @@ export async function onRequest(context) {
 
     if (path === '/settings' && method === 'PUT') {
       checkPerm('settings');
+      const pnId = body.paynow_id !== undefined ? String(body.paynow_id || '').trim() : (b.paynow_id || '');
+      const pnKey = body.paynow_key && String(body.paynow_key).trim() ? String(body.paynow_key).trim() : (b.paynow_key || '');
       await db.prepare(
-        `UPDATE businesses SET name=?, address=?, phone=?, currency=?, secondary_currency=?, exchange_rate=?, tax_rate=?, footer=? WHERE id=?`
+        `UPDATE businesses SET name=?, address=?, phone=?, currency=?, secondary_currency=?, exchange_rate=?, tax_rate=?, footer=?, paynow_id=?, paynow_key=? WHERE id=?`
       ).bind(
         String(body.name || b.name).trim(), String(body.address ?? b.address).trim(),
         String(body.phone ?? b.phone).trim(), String(body.currency || b.currency).trim().slice(0, 8),
         String(body.secondary_currency ?? b.secondary_currency).trim().slice(0, 8),
         Number(body.exchange_rate ?? b.exchange_rate), Number(body.tax_rate ?? b.tax_rate),
-        String(body.footer ?? b.footer).trim(), b.id
+        String(body.footer ?? b.footer).trim(), pnId || null, pnKey || null, b.id
       ).run();
       return json({ ok: true });
+    }
+
+    // Shop-level EcoCash USSD Push at the POS Till (Retail & Business tiers)
+    if (path === '/pos/ecocash-push' && method === 'POST') {
+      checkPerm('pos');
+      const allowed = me.is_superuser || b.plan === 'lifetime' || b.tier === 'retail' || b.tier === 'business';
+      if (!allowed) return err('EcoCash USSD Push at the till requires the Retail ($15) or Business ($27) plan.', 403);
+      if (!b.paynow_id || !b.paynow_key) return err('Add your shop Paynow Integration ID and Key in Settings first.');
+      const phone = String(body.phone || '').replace(/[^\d]/g, '');
+      const amount = Number(body.amount || 0);
+      if (phone.length < 9) return err('Enter a valid customer EcoCash number (e.g. 0771234567).');
+      if (amount <= 0) return err('Sale total must be greater than 0.');
+
+      const ref = `POS-${b.id}-${Date.now()}`;
+      const entries = [
+        ['id', b.paynow_id],
+        ['reference', ref],
+        ['amount', amount.toFixed(2)],
+        ['additionalinfo', `${b.name} POS Sale`],
+        ['returnurl', `${url.origin}/`],
+        ['resulturl', `${url.origin}/api/billing/webhook`],
+        ['authemail', env.PAYNOW_EMAIL || 'loastudios.hq@gmail.com'],
+        ['status', 'Message'],
+        ['phone', phone],
+        ['method', 'ecocash'],
+      ];
+      const hash = await paynowHash(entries, b.paynow_key);
+      entries.push(['hash', hash]);
+      const formBody = entries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+      const pnRes = await fetch('https://www.paynow.co.zw/interface/remotetransaction', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: formBody,
+      });
+      const pnData = parseFormEncoded(await pnRes.text());
+      if (String(pnData.status || '').toLowerCase() !== 'ok') {
+        return err(pnData.error || 'Paynow rejected the EcoCash prompt. Check your Paynow keys or customer number.');
+      }
+      return json({ poll_url: pnData.pollurl || '', instructions: pnData.instructions || 'PIN prompt sent to customer phone.' });
+    }
+
+    if (path === '/pos/ecocash-poll' && method === 'POST') {
+      checkPerm('pos');
+      const pollUrl = String(body.poll_url || '');
+      if (!pollUrl.startsWith('https://www.paynow.co.zw/')) return err('Invalid poll URL.');
+      const res = await fetch(pollUrl);
+      const data = parseFormEncoded(await res.text());
+      const st = String(data.status || 'Pending');
+      return json({ paid: st.toLowerCase() === 'paid', status: st });
     }
 
     if (path === '/settings/rate' && method === 'POST') {

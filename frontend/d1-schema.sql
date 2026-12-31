@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS businesses (
   is_active INTEGER DEFAULT 1,
   paid_until TEXT,
   grace_days INTEGER DEFAULT 3,
-  tier TEXT DEFAULT 'starter'
+  tier TEXT DEFAULT 'starter',
+  paynow_id TEXT,
+  paynow_key TEXT
 );
 
 CREATE TABLE IF NOT EXISTS users (
