@@ -1,3 +1,4 @@
+import BillingCard from './BillingCard';
 import AccountSecurityCard from './AccountSecurityCard';
 import { useEffect, useState } from 'react'
 import { Save, UserPlus, Trash2 } from 'lucide-react'
@@ -19,7 +20,7 @@ const PRESETS = {
   Manager: { pos: true, reports: true, costs: true, inventory: true, refunds: true, settings: false },
 }
 
-export default function SettingsView({ business, currentUser, onRefresh }) {
+export default function SettingsView({ business, currentUser, subscription, role, onRefresh }) {
   const [form, setForm] = useState({ ...business })
   const [staff, setStaff] = useState([])
   const [newStaff, setNewStaff] = useState({ username: '', password: '', title: 'Cashier', pin: '1234', permissions: { ...PRESETS.Cashier } })
@@ -143,6 +144,7 @@ export default function SettingsView({ business, currentUser, onRefresh }) {
         </div>
       </div>
     
+      <BillingCard subscription={subscription} role={role} onRefresh={onRefresh} />
       <AccountSecurityCard />
     </div>
   )

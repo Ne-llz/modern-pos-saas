@@ -114,7 +114,7 @@ export default function AdminView() {
         <table className="w-full text-left text-sm">
           <thead className="border-b border-slate-200 text-xs uppercase text-slate-500 dark:border-slate-800">
             <tr>
-              <th className="py-2">Business</th><th>Staff</th><th>Plan</th><th>Status</th><th>Paid Until</th><th className="text-right">Controls</th>
+              <th className="py-2">Business</th><th>Staff</th><th>Tier</th><th>Plan</th><th>Status</th><th>Paid Until</th><th className="text-right">Controls</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -128,7 +128,15 @@ export default function AdminView() {
               return (
                 <tr key={b.id}>
                   <td className="py-3"><b className="block">{b.name}</b><span className="text-xs text-slate-500">{b.phone || 'No phone'}</span></td>
-                  <td>{b.staff_count}</td>
+                  <td>{b.staff_count}{b.max_staff < 9999 ? / : ''}</td>
+                  <td>
+                    <select value={b.tier || 'starter'} onChange={e => run(b.id, { action: 'set_tier', tier: e.target.value }, Updated  to  tier.)}
+                      className="rounded-lg border border-slate-300 bg-transparent px-2 py-1 text-xs font-semibold capitalize dark:border-slate-700">
+                      <option value="starter" className="bg-slate-900">Starter ()</option>
+                      <option value="retail" className="bg-slate-900">Retail ()</option>
+                      <option value="business" className="bg-slate-900">Business ()</option>
+                    </select>
+                  </td>
                   <td className="capitalize">{b.plan}</td>
                   <td><span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold uppercase ${badgeStyle[styleKey] || ''}`}>{displayStatus}</span></td>
                   <td className="font-mono text-xs">{b.plan === 'lifetime' ? 'Never expires' : (b.paid_until || '—')}</td>

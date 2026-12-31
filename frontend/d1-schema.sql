@@ -1,4 +1,4 @@
-﻿CREATE TABLE IF NOT EXISTS businesses (
+CREATE TABLE IF NOT EXISTS businesses (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
   address TEXT DEFAULT '',
@@ -11,7 +11,8 @@
   plan TEXT DEFAULT 'monthly',
   is_active INTEGER DEFAULT 1,
   paid_until TEXT,
-  grace_days INTEGER DEFAULT 3
+  grace_days INTEGER DEFAULT 3,
+  tier TEXT DEFAULT 'starter'
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS users (
   title TEXT DEFAULT '',
   permissions TEXT DEFAULT '{}',
   pin TEXT DEFAULT '1234',
+  session_id TEXT,
   FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
 );
 
@@ -94,4 +96,18 @@ CREATE TABLE IF NOT EXISTS sale_items (
   price REAL NOT NULL,
   cost REAL NOT NULL,
   FOREIGN KEY (sale_id) REFERENCES sales(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  reference TEXT NOT NULL UNIQUE,
+  business_id INTEGER NOT NULL,
+  tier TEXT NOT NULL,
+  amount REAL NOT NULL,
+  method TEXT DEFAULT 'web',
+  poll_url TEXT,
+  status TEXT DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  paid_at TEXT,
+  FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
 );

@@ -1,3 +1,4 @@
+import BillingCard from './BillingCard'
 import { TrendingUp } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react'
 import {
@@ -268,7 +269,7 @@ export default function App() {
   if (sub?.locked && !data.is_superuser) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4 dark:bg-slate-950">
-        <div className="card w-full max-w-md space-y-4 p-6 text-center">
+        <div className="card w-full max-w-xl space-y-4 p-6 text-center">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-rose-500/15 text-rose-500"><Lock size={24} /></div>
           <h1 className="text-xl font-bold">{shop.name}</h1>
           <p className="text-sm text-slate-500">
@@ -276,8 +277,11 @@ export default function App() {
               ? 'This workspace has been temporarily suspended. Please contact your POS provider to reactivate.'
               : `Your monthly subscription expired on ${sub.paid_until}. Please renew to unlock your POS till and reports.`}
           </p>
+          {sub.status !== 'suspended' && (
+            <BillingCard subscription={sub} role={data.role} onRefresh={refresh} isLockedScreen />
+          )}
           <div className="flex gap-2 pt-2">
-            <button onClick={refresh} className="btn flex-1">Check Again</button>
+            <button onClick={refresh} className="btn-ghost flex-1">Check Status</button>
             <button onClick={signOut} className="btn-ghost flex-1">Sign out</button>
           </div>
         </div>
@@ -629,7 +633,7 @@ export default function App() {
         {tab === 'admin' && data.is_superuser && <AdminView />}
 
         {/* TAB 6: SETTINGS */}
-        {tab === 'settings' && perms.settings && <SettingsView business={shop} currentUser={session.user} onRefresh={refresh} />}
+        {tab === 'settings' && perms.settings && <SettingsView business={shop} currentUser={session.user} subscription={sub} role={data.role} onRefresh={refresh} />}
 
         {/* TAB 7: LOW STOCK ALERTS */}
         {tab === 'alerts' && (

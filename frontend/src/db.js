@@ -1,4 +1,4 @@
-﻿import Dexie from 'dexie'
+import Dexie from 'dexie'
 export const db = new Dexie('modern-pos')
 db.version(1).stores({ meta: 'key', outbox: 'id, user' })
 export const get = async key => (await db.meta.get(key))?.value
@@ -172,5 +172,17 @@ export async function fetchAdminBusinesses() {
 export async function adminBusinessAction(id, payload) {
   const r = await api(`/api/admin/businesses/${id}/`, payload, 'POST')
   if (!r.ok) throw new Error(await parseError(r, 'Admin action failed.'))
+  return r.json()
+}
+
+export async function startBillingCheckout(payload) {
+  const r = await api('/api/billing/checkout/', payload, 'POST')
+  if (!r.ok) throw new Error(await parseError(r, 'Could not start Paynow checkout.'))
+  return r.json()
+}
+
+export async function verifyBillingPayment(reference) {
+  const r = await api('/api/billing/verify/', { reference }, 'POST')
+  if (!r.ok) throw new Error(await parseError(r, 'Could not verify payment.'))
   return r.json()
 }

@@ -1,5 +1,12 @@
 const ALL_PERMS = ['pos', 'reports', 'costs', 'inventory', 'refunds', 'settings'];
 
+const TIERS = {
+  starter: { id: 'starter', name: 'Starter', price: 7, max_staff: 2 },
+  retail: { id: 'retail', name: 'Retail', price: 15, max_staff: 5 },
+  business: { id: 'business', name: 'Business', price: 27, max_staff: 9999 },
+};
+const getTier = (t) => TIERS[t] || TIERS.starter;
+
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), {
     status,
@@ -56,6 +63,28 @@ async function verifyJwt(token, secret) {
   }
 }
 
+async function paynowHash(entries, integrationKey) {
+  let str = '';
+  for (const [k, v] of entries) {
+    if (k.toLowerCase() !== 'hash') str += String(v ?? '');
+  }
+  str += integrationKey;
+  const buf = await crypto.subtle.digest('SHA-512', new TextEncoder().encode(str));
+  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+
+function parseFormEncoded(text) {
+  const out = {};
+  for (const part of String(text || '').split('&')) {
+    if (!part) continue;
+    const idx = part.indexOf('=');
+    const k = decodeURIComponent((idx >= 0 ? part.slice(0, idx) : part).replace(/\+/g, ' '));
+    const v = decodeURIComponent((idx >= 0 ? part.slice(idx + 1) : '').replace(/\+/g, ' '));
+    out[k.toLowerCase()] = v;
+  }
+  return out;
+}
+
 const todayStr = () => new Date().toISOString().slice(0, 10);
 const addDays = (dateStr, days) => {
   const d = new Date(`${dateStr}T00:00:00Z`);
@@ -64,19 +93,44 @@ const addDays = (dateStr, days) => {
 };
 
 function subStatus(b) {
+  const t = getTier(b.tier);
+  const base = { tier: t.id, tier_name: t.name, tier_price: t.price, max_staff: t.max_staff };
   if (!b.is_active) {
-    return { plan: b.plan, is_active: false, paid_until: b.paid_until || null, grace_days: b.grace_days, status: 'suspended', locked: true, days_left: 0 };
+    return { ...base, plan: b.plan, is_active: false, paid_until: b.paid_until || null, grace_days: b.grace_days, status: 'suspended', locked: true, days_left: 0 };
   }
   if (b.plan === 'lifetime') {
-    return { plan: 'lifetime', is_active: true, paid_until: null, grace_days: b.grace_days, status: 'lifetime', locked: false, days_left: null };
+    return { ...base, plan: 'lifetime', is_active: true, paid_until: null, grace_days: b.grace_days, status: 'lifetime', locked: false, days_left: null };
   }
   if (!b.paid_until) {
-    return { plan: 'monthly', is_active: true, paid_until: null, grace_days: b.grace_days, status: 'active', locked: false, days_left: null };
+    return { ...base, plan: 'monthly', is_active: true, paid_until: null, grace_days: b.grace_days, status: 'active', locked: false, days_left: null };
   }
   const diff = Math.floor((new Date(`${b.paid_until}T00:00:00Z`) - new Date(`${todayStr()}T00:00:00Z`)) / 86400000);
-  if (diff >= 0) return { plan: 'monthly', is_active: true, paid_until: b.paid_until, grace_days: b.grace_days, status: 'active', locked: false, days_left: diff };
-  if (diff >= -b.grace_days) return { plan: 'monthly', is_active: true, paid_until: b.paid_until, grace_days: b.grace_days, status: 'grace', locked: false, days_left: diff };
-  return { plan: 'monthly', is_active: true, paid_until: b.paid_until, grace_days: b.grace_days, status: 'expired', locked: true, days_left: diff };
+  if (diff >= 0) return { ...base, plan: 'monthly', is_active: true, paid_until: b.paid_until, grace_days: b.grace_days, status: 'active', locked: false, days_left: diff };
+  if (diff >= -b.grace_days) return { ...base, plan: 'monthly', is_active: true, paid_until: b.paid_until, grace_days: b.grace_days, status: 'grace', locked: false, days_left: diff };
+  return { ...base, plan: 'monthly', is_active: true, paid_until: b.paid_until, grace_days: b.grace_days, status: 'expired', locked: true, days_left: diff };
+}
+
+async function applyPaidSubscription(db, payment) {
+  const res = await db.prepare(`UPDATE payments SET status='paid', paid_at=? WHERE id=? AND status != 'paid'`)
+    .bind(new Date().toISOString(), payment.id).run();
+  if (!res.meta || res.meta.changes === 0) return;
+
+  const biz = await db.prepare('SELECT * FROM businesses WHERE id=?').bind(payment.business_id).first();
+  if (!biz) return;
+
+  const currentTier = biz.tier || 'starter';
+  let nextDate;
+  if (payment.tier !== currentTier) {
+    // Switching tiers overrides the current plan and starts a fresh 30-day streak
+    nextDate = addDays(todayStr(), 30);
+  } else {
+    // Renewing the same tier extends from paid_until (or today if expired)
+    const base = biz.paid_until && biz.paid_until > todayStr() ? biz.paid_until : todayStr();
+    nextDate = addDays(base, 30);
+  }
+
+  await db.prepare(`UPDATE businesses SET tier=?, plan='monthly', is_active=1, paid_until=? WHERE id=?`)
+    .bind(payment.tier, nextDate, biz.id).run();
 }
 
 function resolvePerms(u) {
@@ -92,8 +146,8 @@ async function ensureSeeded(db) {
   const count = await db.prepare('SELECT COUNT(*) as c FROM users').first('c');
   if (count > 0) return;
   const biz = await db.prepare(
-    `INSERT INTO businesses (name, address, phone, currency, secondary_currency, exchange_rate, plan, is_active)
-     VALUES ('Demo Shop', 'Kwekwe, Zimbabwe', '+263770000000', 'USD', 'ZiG', 28.0, 'lifetime', 1)`
+    `INSERT INTO businesses (name, address, phone, currency, secondary_currency, exchange_rate, plan, tier, is_active)
+     VALUES ('Demo Shop', 'Kwekwe, Zimbabwe', '+263770000000', 'USD', 'ZiG', 28.0, 'lifetime', 'business', 1)`
   ).run();
   const bizId = biz.meta.last_row_id;
   const pw = await hashPassword('owner123');
@@ -101,11 +155,6 @@ async function ensureSeeded(db) {
     `INSERT INTO users (username, password_hash, is_superuser, business_id, role, title, pin)
      VALUES ('owner', ?, 1, ?, 'owner', 'Owner', '1234')`
   ).bind(pw, bizId).run();
-  await db.batch([
-    db.prepare(`INSERT INTO products (business_id, name, category, sku, cost, price, stock) VALUES (?, 'Coca-Cola 500ml', 'Drinks', 'DRK-001', 0.60, 1.00, 48)`).bind(bizId),
-    db.prepare(`INSERT INTO products (business_id, name, category, sku, cost, price, stock) VALUES (?, 'Bread Loaf', 'Bakery', 'BAK-001', 0.85, 1.20, 20)`).bind(bizId),
-    db.prepare(`INSERT INTO products (business_id, name, category, sku, cost, price, stock) VALUES (?, 'Cooking Oil 2L', 'Groceries', 'GRC-001', 3.10, 4.00, 15)`).bind(bizId),
-  ]);
 }
 
 async function getAuthUser(request, db, secret) {
@@ -115,6 +164,8 @@ async function getAuthUser(request, db, secret) {
   if (!payload || !payload.uid) return null;
   const user = await db.prepare('SELECT * FROM users WHERE id = ? AND is_active = 1').bind(payload.uid).first();
   if (!user) return null;
+  // Single-Session Lock: if user logged in elsewhere, reject older tokens
+  if (user.session_id && payload.sid !== user.session_id) return null;
   const business = await db.prepare('SELECT * FROM businesses WHERE id = ?').bind(user.business_id).first();
   if (!business) return null;
   return { user, business };
@@ -125,16 +176,35 @@ const cleanOpt = (v) => { const s = String(v ?? '').trim(); return s ? s : null;
 export async function onRequest(context) {
   const { request, env, params } = context;
   const db = env.DB;
-  if (!db) return err("D1 database binding 'DB' is missing. Add it in Cloudflare Pages Settings -> Bindings.", 500);
+  if (!db) return err("D1 database binding 'DB' is missing.", 500);
 
   const secret = env.JWT_SECRET || 'modern-pos-cloudflare-secret-key';
   const method = request.method.toUpperCase();
   const rawPath = Array.isArray(params.path) ? params.path.join('/') : (params.path || '');
   const path = '/' + rawPath.replace(/^\/+|\/+$/g, '');
   const url = new URL(request.url);
-  const body = ['POST', 'PUT', 'PATCH'].includes(method) ? await request.json().catch(() => ({})) : {};
 
   try {
+    // Public Paynow Webhook (form-urlencoded, verified by SHA-512 hash)
+    if (path === '/billing/webhook' && method === 'POST') {
+      const raw = await request.text();
+      const data = parseFormEncoded(raw);
+      const pnKey = env.PAYNOW_KEY || '';
+      if (!pnKey) return new Response('Not configured', { status: 200 });
+      const entries = Object.entries(data).filter(([k]) => k !== 'hash');
+      const expected = await paynowHash(entries, pnKey);
+      if (expected !== String(data.hash || '').toUpperCase()) {
+        return new Response('Invalid hash', { status: 400 });
+      }
+      if (String(data.status || '').toLowerCase() === 'paid' && data.reference) {
+        const pay = await db.prepare('SELECT * FROM payments WHERE reference=?').bind(data.reference).first();
+        if (pay) await applyPaidSubscription(db, pay);
+      }
+      return new Response('OK', { status: 200 });
+    }
+
+    const body = ['POST', 'PUT', 'PATCH'].includes(method) ? await request.json().catch(() => ({})) : {};
+
     if (path === '/token' && method === 'POST') {
       await ensureSeeded(db);
       const username = String(body.username || '').trim();
@@ -143,15 +213,21 @@ export async function onRequest(context) {
       if (!u || !(await verifyPassword(password, u.password_hash))) {
         return err('Invalid username or password.', 401);
       }
-      const access = await signJwt({ uid: u.id, type: 'access' }, secret, 60 * 60 * 24);
-      const refresh = await signJwt({ uid: u.id, type: 'refresh' }, secret, 60 * 60 * 24 * 30);
+      const sid = crypto.randomUUID();
+      await db.prepare('UPDATE users SET session_id=? WHERE id=?').bind(sid, u.id).run();
+      const access = await signJwt({ uid: u.id, sid, type: 'access' }, secret, 60 * 60 * 24);
+      const refresh = await signJwt({ uid: u.id, sid, type: 'refresh' }, secret, 60 * 60 * 24 * 30);
       return json({ access, refresh });
     }
 
     if (path === '/token/refresh' && method === 'POST') {
       const payload = await verifyJwt(String(body.refresh || ''), secret);
       if (!payload || !payload.uid) return err('Invalid refresh token.', 401);
-      const access = await signJwt({ uid: payload.uid, type: 'access' }, secret, 60 * 60 * 24);
+      const u = await db.prepare('SELECT * FROM users WHERE id=? AND is_active=1').bind(payload.uid).first();
+      if (!u || (u.session_id && payload.sid !== u.session_id)) {
+        return err('Signed in on another device. Please log in again.', 401);
+      }
+      const access = await signJwt({ uid: u.id, sid: u.session_id, type: 'access' }, secret, 60 * 60 * 24);
       return json({ access });
     }
 
@@ -167,7 +243,7 @@ export async function onRequest(context) {
       if (exists) return err('That username is already taken. Try another.');
       const trialEnd = addDays(todayStr(), 14);
       const biz = await db.prepare(
-        `INSERT INTO businesses (name, currency, plan, is_active, paid_until) VALUES (?, ?, 'monthly', 1, ?)`
+        `INSERT INTO businesses (name, currency, plan, tier, is_active, paid_until) VALUES (?, ?, 'monthly', 'starter', 1, ?)`
       ).bind(bName, currency, trialEnd).run();
       const pw = await hashPassword(password);
       await db.prepare(
@@ -177,7 +253,7 @@ export async function onRequest(context) {
     }
 
     const ctx = await getAuthUser(request, db, secret);
-    if (!ctx) return err('Authentication credentials were not provided.', 401);
+    if (!ctx) return err('Session expired or signed in on another device.', 401);
     const { user: me, business: b } = ctx;
     const perms = resolvePerms(me);
     const sub = subStatus(b);
@@ -185,11 +261,6 @@ export async function onRequest(context) {
     const checkPerm = (p) => { checkActive(); if (!perms[p]) throw { status: 403, msg: `You do not have permission for: ${p}.` }; };
 
     if (path === '/bootstrap' && method === 'GET') {
-      if (me.username.toLowerCase() === 'nellz' && !me.is_superuser) {
-        await db.prepare('UPDATE users SET is_superuser = 1 WHERE id = ?').bind(me.id).run();
-        await db.prepare("UPDATE businesses SET plan = 'lifetime', is_active = 1 WHERE id = ?").bind(b.id).run();
-        me.is_superuser = 1;
-      }
       let products = [];
       if (!sub.locked || me.is_superuser) {
         const res = await db.prepare('SELECT p.*, COALESCE(SUM(CASE WHEN s.is_refunded = 0 OR s.is_refunded IS NULL THEN si.qty ELSE 0 END), 0) AS sold_qty FROM products p LEFT JOIN sale_items si ON si.product_id = p.id LEFT JOIN sales s ON s.id = si.sale_id WHERE p.business_id = ? GROUP BY p.id ORDER BY sold_qty DESC, p.name ASC').bind(b.id).all();
@@ -213,6 +284,92 @@ export async function onRequest(context) {
         },
         products,
       });
+    }
+
+    // Paynow Billing Checkout (allowed even when subscription is locked so owner can pay!)
+    if (path === '/billing/checkout' && method === 'POST') {
+      if (me.role !== 'owner' && !me.is_superuser) return err('Only the shop Owner can manage billing.', 403);
+      const pnId = env.PAYNOW_ID || '';
+      const pnKey = env.PAYNOW_KEY || '';
+      if (!pnId || !pnKey) {
+        return err('Online Paynow checkout is being activated. Please check back shortly or contact support.', 503);
+      }
+      const targetTier = TIERS[body.tier];
+      if (!targetTier) return err('Invalid subscription tier selected.');
+
+      // Downgrade guardrail
+      const activeStaff = await db.prepare('SELECT COUNT(*) as c FROM users WHERE business_id=? AND is_active=1').bind(b.id).first('c');
+      if (activeStaff > targetTier.max_staff) {
+        return err(`You currently have ${activeStaff} active accounts. Remove ${activeStaff - targetTier.max_staff} staff account(s) in Settings before switching to ${targetTier.name}.`);
+      }
+
+      const payMethod = body.method === 'ecocash' ? 'ecocash' : 'web';
+      const phone = String(body.phone || '').replace(/[^\d]/g, '');
+      if (payMethod === 'ecocash' && phone.length < 9) {
+        return err('Enter a valid EcoCash mobile number (e.g. 0771234567).');
+      }
+
+      const reference = `LOA-${b.id}-${Date.now()}`;
+      const origin = url.origin;
+      const entries = [
+        ['id', pnId],
+        ['reference', reference],
+        ['amount', targetTier.price.toFixed(2)],
+        ['additionalinfo', `LOA POS ${targetTier.name} Plan (${b.name})`],
+        ['returnurl', `${origin}/?billing_ref=${reference}`],
+        ['resulturl', `${origin}/api/billing/webhook`],
+        ['authemail', env.PAYNOW_EMAIL || 'loastudios.hq@gmail.com'],
+        ['status', 'Message'],
+      ];
+      if (payMethod === 'ecocash') {
+        entries.push(['phone', phone], ['method', 'ecocash']);
+      }
+      const hash = await paynowHash(entries, pnKey);
+      entries.push(['hash', hash]);
+
+      const formBody = entries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+      const endpoint = payMethod === 'ecocash'
+        ? 'https://www.paynow.co.zw/interface/remotetransaction'
+        : 'https://www.paynow.co.zw/interface/initiatetransaction';
+
+      const pnRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: formBody,
+      });
+      const pnData = parseFormEncoded(await pnRes.text());
+      if (String(pnData.status || '').toLowerCase() !== 'ok') {
+        return err(pnData.error || 'Paynow could not start the transaction. Try again.');
+      }
+
+      await db.prepare(
+        `INSERT INTO payments (reference, business_id, tier, amount, method, poll_url, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`
+      ).bind(reference, b.id, targetTier.id, targetTier.price, payMethod, pnData.pollurl || '', new Date().toISOString()).run();
+
+      return json({
+        reference,
+        method: payMethod,
+        browser_url: pnData.browserurl || null,
+        instructions: pnData.instructions || 'Enter your EcoCash PIN on the prompt sent to your phone.',
+      });
+    }
+
+    if (path === '/billing/verify' && method === 'POST') {
+      const ref = String(body.reference || '').trim();
+      const pay = await db.prepare('SELECT * FROM payments WHERE reference=? AND business_id=?').bind(ref, b.id).first();
+      if (!pay) return err('Payment reference not found.');
+      if (pay.status === 'paid') return json({ paid: true, status: 'Paid' });
+      if (!pay.poll_url) return json({ paid: false, status: 'Pending' });
+
+      const pollRes = await fetch(pay.poll_url);
+      const pollData = parseFormEncoded(await pollRes.text());
+      const st = String(pollData.status || 'Pending');
+      if (st.toLowerCase() === 'paid') {
+        await applyPaidSubscription(db, pay);
+        return json({ paid: true, status: 'Paid' });
+      }
+      return json({ paid: false, status: st });
     }
 
     if (path === '/account/credentials' && method === 'POST') {
@@ -240,6 +397,7 @@ export async function onRequest(context) {
       await db.prepare('UPDATE users SET username=?, password_hash=? WHERE id=?').bind(finalUsername, finalHash, me.id).run();
       return json({ ok: true, username: finalUsername });
     }
+
     if (path === '/settings' && method === 'PUT') {
       checkPerm('settings');
       await db.prepare(
@@ -508,6 +666,11 @@ export async function onRequest(context) {
         return json(rows.map((u) => ({ id: u.id, username: u.username, role: u.role, title: u.title || u.role, pin: u.pin, permissions: resolvePerms(u) })));
       }
       if (method === 'POST') {
+        const tierInfo = getTier(b.tier);
+        const currentCount = await db.prepare('SELECT COUNT(*) as c FROM users WHERE business_id=? AND is_active=1').bind(b.id).first('c');
+        if (!me.is_superuser && b.plan !== 'lifetime' && currentCount >= tierInfo.max_staff) {
+          return err(`Your ${tierInfo.name} plan ($${tierInfo.price}/mo) allows up to ${tierInfo.max_staff} accounts. Upgrade your plan below to add more tills.`, 403);
+        }
         const username = String(body.username || '').trim(), password = String(body.password || '');
         if (!username || password.length < 4) return err('Username and password (min 4 chars) are required.');
         const exists = await db.prepare('SELECT id FROM users WHERE LOWER(username)=LOWER(?)').bind(username).first();
@@ -557,6 +720,9 @@ export async function onRequest(context) {
         const plan = body.plan === 'lifetime' ? 'lifetime' : 'monthly';
         const nextDate = plan === 'monthly' && !target.paid_until ? addDays(todayStr(), 30) : target.paid_until;
         await db.prepare('UPDATE businesses SET plan=?, paid_until=? WHERE id=?').bind(plan, nextDate, bid).run();
+      } else if (action === 'set_tier') {
+        const tier = TIERS[body.tier] ? body.tier : 'starter';
+        await db.prepare('UPDATE businesses SET tier=? WHERE id=?').bind(tier, bid).run();
       } else {
         return err('Unknown admin action.');
       }
